@@ -641,6 +641,131 @@ class UserSource:
         }
 
 
+# >>> MULTISOURCE PATCH BEGIN >>>
+# ---------------------------------------------------------------------------
+# 社区补丁：多源兜底 + 平台过滤（不改动上游 UserSource / SourceManager 逻辑）
+#
+# 环境变量：
+#   LX_EXCLUDE_PLATFORMS  逗号分隔，如 "kg"（播放解析时跳过酷狗路径）
+#   LX_EXTRA_SOURCES      逗号分隔的额外源 URL（http/https/file://，最多 4 个）
+#
+# get() 返回 CompositeSource，实现与 UserSource 相同的只读接口，app.py / WebUI
+# 无需任何改动。回滚：还原本文件到补丁前版本即可。
+# ---------------------------------------------------------------------------
+
+
+# 单文件补丁内嵌的默认额外源（逗号分隔 URL）。留空则只启用环境变量配置。
+# 容器内路径为 /data/lxmusic/uploads/，对应宿主 sources-data/lxmusic/uploads/。
+# 示例：_PATCH_EXTRA_SOURCES_DEFAULT = "file:///data/lxmusic/uploads/星空音源.js"
+_PATCH_EXTRA_SOURCES_DEFAULT = ""
+
+
+def _patch_excluded_platforms() -> "set[str]":
+    """确定取流时要跳过的平台。
+
+    优先用显式 LX_EXCLUDE_PLATFORMS；否则从 LX_SOURCES 推导——LX_SOURCES 是
+    上游白名单变量（已在容器 env 导出白名单里），若它明确列出了平台且不含
+    某平台，则该平台视为被排除。这样只需改 .env 的 LX_SOURCES 即可控制
+    "播放时不解析哪些平台"，无需新增环境变量、无需改 env_flag.sh。
+    """
+    explicit = os.environ.get("LX_EXCLUDE_PLATFORMS", "")
+    excluded = {p.strip().lower() for p in explicit.split(",") if p.strip()}
+    if excluded:
+        return excluded
+    allow_raw = os.environ.get("LX_SOURCES", "").strip()
+    if allow_raw:
+        allowed = {p.strip().lower() for p in allow_raw.split(",") if p.strip()}
+        return {p for p in MUSIC_PLATFORMS if p not in allowed}
+    return set()
+
+
+class CompositeSource:
+    """把主源 + 额外源聚合成一个具有 UserSource 只读接口的对象。"""
+
+    def __init__(self, sources: "list[UserSource]", excluded: "set[str] | None" = None):
+        self._sources = [s for s in sources if s is not None]
+        self._excluded = excluded or set()
+        merged: dict[str, dict] = {}
+        for s in self._sources:
+            for code, info in (s.platforms or {}).items():
+                if code in self._excluded:
+                    continue
+                cur = merged.get(code)
+                if cur is None:
+                    merged[code] = dict(info)
+                else:
+                    qs = list(dict.fromkeys(
+                        list(cur.get("qualitys") or []) + list(info.get("qualitys") or [])
+                    ))
+                    cur["qualitys"] = qs
+        self.platforms = merged
+
+    @property
+    def running(self) -> bool:
+        return any(s.running for s in self._sources)
+
+    def qualitys(self, platform: str) -> "list[str]":
+        if platform in self._excluded:
+            return []
+        out: list[str] = []
+        for s in self._sources:
+            for q in s.qualitys(platform):
+                if q not in out:
+                    out.append(q)
+        return out
+
+    def music_platforms(self) -> "list[str]":
+        return [p for p in MUSIC_PLATFORMS if p in self.platforms]
+
+    async def music_url(self, music_info: dict, quality: "str | None", *,
+                        platform: str, timeout: float = 10.0) -> str:
+        """逐源尝试解析；首个成功拿到直链的源胜出，失败自动换下一个。"""
+        if platform in self._excluded:
+            raise SourceError("resolve", f"平台 {platform} 已被 LX_EXCLUDE_PLATFORMS 排除")
+        last_exc: "Exception | None" = None
+        for s in self._sources:
+            if not s.running:
+                continue
+            if platform not in (s.platforms or {}):
+                continue
+            try:
+                return await s.music_url(music_info, quality,
+                                         platform=platform, timeout=timeout)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 换下一个源继续尝试
+                last_exc = exc
+                logger.debug("composite source %s failed on %s: %s",
+                             (s.meta.get("name") or "?"), platform, type(exc).__name__)
+        if last_exc is not None:
+            raise last_exc
+        raise SourceError("resolve", "没有可用的音源能解析该平台")
+
+    def describe(self) -> dict:
+        return {
+            "name": "composite",
+            "version": "1.0",
+            "author": "community-patch",
+            "description": "多源聚合 + 平台过滤",
+            "homepage": "",
+            "platforms": {
+                code: {"name": info["name"], "qualitys": info["qualitys"]}
+                for code, info in sorted(self.platforms.items())
+            },
+            "running": self.running,
+            "started_at": 0,
+            "pid": None,
+            "uptime_s": None,
+            "members": [
+                {"name": s.meta.get("name") or "", "version": s.meta.get("version") or "",
+                 "running": s.running}
+                for s in self._sources
+            ],
+            "excluded_platforms": sorted(self._excluded),
+        }
+# <<< MULTISOURCE PATCH END <<<
+
+
 class SourceManager:
     """当前激活源管理：state.json 持久化（URL + 脚本缓存），env 仅作首次种子。"""
 
@@ -662,6 +787,8 @@ class SourceManager:
         self._lock = asyncio.Lock()
         self.active_url = ""
         self.last_error = ""
+        # >>> MULTISOURCE PATCH: 额外源列表（启动时加载，供 CompositeSource 聚合）
+        self._extra_runtimes: "list[UserSource]" = []
 
     # ------------------------------------------------------------------ 状态
 
@@ -747,6 +874,30 @@ class SourceManager:
             except SourceError as exc:
                 self.last_error = f"{exc.category}: {exc}"
                 logger.warning("lx source init failed: %s", exc)
+        # >>> MULTISOURCE PATCH: 启动时加载额外源（失败只告警，不影响主源）
+        await self._load_extra_sources()
+
+    async def _load_extra_sources(self) -> None:
+        """加载额外源（最多 4 个），供 music_url 兜底。
+
+        URL 来源优先级：LX_EXTRA_SOURCES 环境变量 > 模块常量 _PATCH_EXTRA_SOURCES_DEFAULT。
+        后者是单文件补丁的内嵌配置，避免改动容器 env 白名单（env_flag.sh）。
+        """
+        raw = os.environ.get("LX_EXTRA_SOURCES", "") or _PATCH_EXTRA_SOURCES_DEFAULT
+        urls = [u.strip() for u in raw.split(",") if u.strip()][:4]
+        if not urls:
+            return
+        for url in urls:
+            try:
+                script = await download_script(url)
+                meta = parse_script_meta(script)
+                runtime = UserSource(script, meta, script_dir=str(self.state_dir))
+                await runtime.start()
+                self._extra_runtimes.append(runtime)
+                logger.info("extra lx source loaded: %s (%s)", url[:80],
+                            meta.get("name") or "?")
+            except Exception as exc:  # noqa: BLE001 - 额外源失败不影响主源
+                logger.warning("extra lx source failed %s: %s", url[:80], type(exc).__name__)
 
     async def shutdown(self) -> None:
         async with self._lock:
@@ -754,12 +905,27 @@ class SourceManager:
             self._runtime = None
             if runtime is not None:
                 await runtime.stop()
+            # >>> MULTISOURCE PATCH: 停止额外源
+            for extra in self._extra_runtimes:
+                try:
+                    await extra.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._extra_runtimes = []
 
-    def get(self) -> "UserSource | None":
-        runtime = self._runtime
-        if runtime is not None and runtime.running:
-            return runtime
-        return None
+    def get(self) -> "UserSource | CompositeSource | None":
+        """返回聚合视图：主源 + 额外源，并应用平台过滤。"""
+        primary = self._runtime if (self._runtime is not None and self._runtime.running) else None
+        excluded = _patch_excluded_platforms()
+        members = ([primary] if primary is not None else []) + [
+            s for s in self._extra_runtimes if s.running
+        ]
+        if not members:
+            return None
+        # 无额外源、无过滤：走原路径，零开销零行为变化
+        if len(members) == 1 and not excluded:
+            return members[0]
+        return CompositeSource(members, excluded)
 
     def describe(self) -> dict:
         runtime = self.get()
